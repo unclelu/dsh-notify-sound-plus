@@ -99,10 +99,12 @@ function makeContext() {
     get(name) {
       if (name === 'loader') return ctx.__loader
       if (name === 'approval') return ctx.__approval
+      if (name === 'sessionTitle') return ctx.__sessionTitle
       return undefined
     },
     __loader: null,
     __approval: null,
+    __sessionTitle: null,
     webServer: null,
   }
 
@@ -321,6 +323,31 @@ test('需要授权 → approval 通知；解决后清挂起且不重复响', asy
   st = (await stateOf(h.routes)).json
   assert.equal(st.diagnostics.waiting.length, 0)
   assert.equal(st.seq, 1, '解决本身不该再响一次')
+})
+
+test('approval/decided 清挂起且不重复响（0.3.0-rc.1 的真实结算事件名）', async () => {
+  const h = boot()
+  const s = session('s1')
+  h.emit('session/event', s, ev('approval/asked', { id: 'a1' }))
+  assert.equal((await stateOf(h.routes)).json.diagnostics.waiting.length, 1)
+
+  h.emit('session/event', s, ev('approval/decided', { id: 'a1', outcome: 'rejected' }))
+  const st = (await stateOf(h.routes)).json
+  assert.equal(st.diagnostics.waiting.length, 0, 'decided 后应清挂起（拒绝时没有 tool/result 可清）')
+  assert.equal(st.seq, 1, '结算本身不该再响一次')
+})
+
+test('会话标题优先取 sessionTitle 服务快照，拿不到时回落旧字段', async () => {
+  const h = boot()
+  // rc.1：header 无 title，标题由 sessionTitle 服务投影给出 {title, ...}
+  h.ctx.__sessionTitle = { get: (s) => (s.id === 's1' ? { title: '来自标题服务' } : undefined) }
+  h.emit('session/event', session('s1'), ev('turn/end', { turn: 1, reason: { kind: 'completed' } }))
+  assert.equal((await stateOf(h.routes)).json.title, '来自标题服务')
+
+  // 服务返回 undefined 时回落到 header.title（旧版宿主）
+  const old = session('s2', { version: 2, id: 's2', createdAt: 0, isSeeded: false, title: '老字段标题' })
+  h.emit('session/event', old, ev('turn/end', { turn: 1, reason: { kind: 'completed' } }))
+  assert.equal((await stateOf(h.routes)).json.title, '老字段标题')
 })
 
 test('never 策略的老会话（无 policy 事件）：approval/asked 不响', async () => {

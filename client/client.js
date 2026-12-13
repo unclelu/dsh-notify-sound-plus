@@ -1259,7 +1259,7 @@ window.__ModuleLoader__.load({
       // runtime 用 getter 暴露 —— 直接存快照会在 teardown 后留一个已释放的旧对象。
       try {
         window.__DSH_NOTIFY__ = {
-          version: '2.1.0',
+          version: '2.1.1',
           get runtime() { return runtime },
           get state() { return runtime ? runtime.state : null },
           play: function (id) { if (runtime) runtime.play(id, { force: true }) },

@@ -88,13 +88,21 @@ try {
   $Base = "http://127.0.0.1:$Port"
   Ok "选用空闲端口 $Port"
 
-  $Server = Start-Process -FilePath 'dsh' `
+  # PATH 上的 dsh 在 pwsh 里常先解析到 npm 的 .ps1 垫片，Start-Process 无法直接运行 .ps1；
+  # 显式优先用 .cmd 垫片（Windows 可执行垫片），找不到再回落到裸命令名。
+  $DshExe = (Get-Command dsh.cmd -ErrorAction SilentlyContinue).Source
+  if (-not $DshExe) { $DshExe = 'dsh' }
+  $Server = Start-Process -FilePath $DshExe `
     -ArgumentList @('--profile', 'rescue', '--port', "$Port", '--host', '127.0.0.1', '--no-open') `
     -PassThru -NoNewWindow `
     -RedirectStandardOutput (Join-Path $TempHome 'out.log') `
     -RedirectStandardError  (Join-Path $TempHome 'err.log')
 
+  # 0.3.0-rc.1 起 webServer 路由默认要求认证：未建会话直打插件路由回 401。
+  # 先从启动输出里取 token、用它交换登录 Cookie，之后所有请求带同一个 WebSession。
+  $WebSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
   $ready = $false
+  $authed = $false
   for ($i = 0; $i -lt 60; $i++) {
     Assert-Alive '等待实例就绪'
     Start-Sleep -Milliseconds 700
@@ -104,7 +112,16 @@ try {
       Bad "实例提前退出，退出码 $($Server.ExitCode)"
     }
     try {
-      $r = Invoke-WebRequest -Uri "$Base/dsh-notify/state" -UseBasicParsing -TimeoutSec 3
+      if (-not $authed) {
+        $logText = Get-Content (Join-Path $TempHome 'out.log') -Raw -ErrorAction SilentlyContinue
+        $mTok = [regex]::Match($logText, '\?token=([A-Za-z0-9_\-]+)')
+        if (-not $mTok.Success) { continue }
+        # 用启动 token 交换登录 Cookie（只交换一次，后续请求复用会话）
+        Invoke-WebRequest -Uri "$Base/?token=$($mTok.Groups[1].Value)" -WebSession $WebSession -UseBasicParsing -TimeoutSec 10 | Out-Null
+        $authed = $true
+        Ok "已用启动 token 建立鉴权会话"
+      }
+      $r = Invoke-WebRequest -Uri "$Base/dsh-notify/state" -WebSession $WebSession -UseBasicParsing -TimeoutSec 3
       if ($r.StatusCode -eq 200) { $ready = $true; break }
     } catch {}
   }
@@ -112,91 +129,91 @@ try {
   Ok "实例已就绪"
 
   Step "5/7 验证宿主路由与出声判定"
-  $st = Invoke-RestMethod -Uri "$Base/dsh-notify/state" -TimeoutSec 5
+  $st = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/state" -TimeoutSec 5
   if ($st.diagnostics.plugin -ne 'dsh-notify-sound-plus') { Bad "state 不是本插件返回的: $($st.diagnostics.plugin)" }
   if ($st.seq -ne 0) { Bad "初始 seq 应为 0，实际 $($st.seq)" }
   if ($st.diagnostics.routeErrors.Count -gt 0) { Bad "路由注册报错: $($st.diagnostics.routeErrors | ConvertTo-Json -Compress)" }
   Ok "GET /dsh-notify/state -> seq=$($st.seq) mode=$($st.mode) muted=$($st.muted)"
 
   # 自检：ping 一次，应当让 seq 前进并且 sound 是一个真实声音（不是 none）
-  $ping = Invoke-RestMethod -Uri "$Base/dsh-notify/ping" -Method POST -TimeoutSec 5
+  $ping = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/ping" -Method POST -TimeoutSec 5
   if (-not $ping.ok) { Bad "ping 未返回 ok" }
   if ($ping.sound -eq 'none') { Bad "未静音时 ping 的 sound 不该是 none" }
   Ok "POST /dsh-notify/ping -> seq=$($ping.seq) kind=$($ping.kind) sound=$($ping.sound)"
 
   # 临时静音：静音后新通知必须是 none
-  Invoke-RestMethod -Uri "$Base/dsh-notify/mute.json" -Method POST -ContentType 'application/json' -Body '{"muted":true}' -TimeoutSec 5 | Out-Null
-  $muted = Invoke-RestMethod -Uri "$Base/dsh-notify/ping" -Method POST -TimeoutSec 5
+  Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/mute.json" -Method POST -ContentType 'application/json' -Body '{"muted":true}' -TimeoutSec 5 | Out-Null
+  $muted = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/ping" -Method POST -TimeoutSec 5
   if ($muted.sound -ne 'none') { Bad "静音后 sound 应为 none，实际 $($muted.sound)" }
   Ok "静音生效：sound=$($muted.sound)"
   # force 必须能绕过静音（自检/试听要用）
-  $forced = Invoke-RestMethod -Uri "$Base/dsh-notify/ping?force=1" -Method POST -TimeoutSec 5
+  $forced = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/ping?force=1" -Method POST -TimeoutSec 5
   if ($forced.sound -eq 'none') { Bad "force=1 应绕过静音" }
   Ok "force=1 绕过静音：sound=$($forced.sound)"
-  Invoke-RestMethod -Uri "$Base/dsh-notify/mute.json" -Method POST -ContentType 'application/json' -Body '{"muted":false}' -TimeoutSec 5 | Out-Null
+  Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/mute.json" -Method POST -ContentType 'application/json' -Body '{"muted":false}' -TimeoutSec 5 | Out-Null
 
   # 模式 off → none；改回 on
-  Invoke-RestMethod -Uri "$Base/dsh-notify/settings.json" -Method POST -ContentType 'application/json' -Body '{"mode":"off"}' -TimeoutSec 5 | Out-Null
-  $off = Invoke-RestMethod -Uri "$Base/dsh-notify/ping" -Method POST -TimeoutSec 5
+  Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/settings.json" -Method POST -ContentType 'application/json' -Body '{"mode":"off"}' -TimeoutSec 5 | Out-Null
+  $off = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/ping" -Method POST -TimeoutSec 5
   if ($off.sound -ne 'none') { Bad "mode=off 时 sound 应为 none，实际 $($off.sound)" }
   Ok "mode=off 生效：sound=$($off.sound)"
 
   # 逐事件选音 + 深合并（改 done 不能把 question 一起抹了）
-  Invoke-RestMethod -Uri "$Base/dsh-notify/settings.json" -Method POST -TimeoutSec 5 `
+  Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/settings.json" -Method POST -TimeoutSec 5 `
     -ContentType 'application/json' `
     -Body '{"mode":"on","events":{"done":{"sound":"preset:bell"},"question":{"on":false}}}' | Out-Null
-  $bell = Invoke-RestMethod -Uri "$Base/dsh-notify/ping?kind=done" -Method POST -TimeoutSec 5
+  $bell = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/ping?kind=done" -Method POST -TimeoutSec 5
   if ($bell.sound -ne 'preset:bell') { Bad "选了 preset:bell 后 sound 应为它，实际 $($bell.sound)" }
   Ok "逐事件选音生效：done -> $($bell.sound)"
-  $q = Invoke-RestMethod -Uri "$Base/dsh-notify/ping?kind=question" -Method POST -TimeoutSec 5
+  $q = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/ping?kind=question" -Method POST -TimeoutSec 5
   if ($q.sound -ne 'none') { Bad "question 关掉后应为 none，实际 $($q.sound)" }
   Ok "逐事件开关生效：question -> $($q.sound)"
 
-  $back = Invoke-RestMethod -Uri "$Base/dsh-notify/settings.json" -TimeoutSec 5
+  $back = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/settings.json" -TimeoutSec 5
   if ($back.settings.events.question.on -ne $false) { Bad "question 的 on=false 没有被持久化" }
   if ($back.settings.events.done.sound -ne 'preset:bell') { Bad "done 的音没有被持久化" }
 
   # —— 系统通知：默认关 → 打开总开关后按事件弹；与静音是两条独立通道 ——
-  $defSys = Invoke-RestMethod -Uri "$Base/dsh-notify/ping?kind=question" -Method POST -TimeoutSec 5
+  $defSys = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/ping?kind=question" -Method POST -TimeoutSec 5
   if ($defSys.notify -ne $false) { Bad "系统通知总开关默认应为关，实际 notify=$($defSys.notify)" }
   Ok "系统通知默认关闭：notify=$($defSys.notify)"
 
-  Invoke-RestMethod -Uri "$Base/dsh-notify/settings.json" -Method POST -TimeoutSec 5 `
+  Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/settings.json" -Method POST -TimeoutSec 5 `
     -ContentType 'application/json' -Body '{"system":{"enabled":true}}' | Out-Null
   # 界面上只剩一个总开关，所以「打开后哪些事件会弹」由默认值决定：
   # question / approval / done 弹，error 不弹
-  $onQ = Invoke-RestMethod -Uri "$Base/dsh-notify/ping?kind=question" -Method POST -TimeoutSec 5
+  $onQ = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/ping?kind=question" -Method POST -TimeoutSec 5
   if ($onQ.notify -ne $true) { Bad "打开总开关后 question 的 notify 应为 true，实际 $($onQ.notify)" }
-  $onDone = Invoke-RestMethod -Uri "$Base/dsh-notify/ping?kind=done" -Method POST -TimeoutSec 5
+  $onDone = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/ping?kind=done" -Method POST -TimeoutSec 5
   if ($onDone.notify -ne $true) { Bad "任务完成的系统通知应为开，实际 $($onDone.notify)" }
-  $onErr = Invoke-RestMethod -Uri "$Base/dsh-notify/ping?kind=error" -Method POST -TimeoutSec 5
+  $onErr = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/ping?kind=error" -Method POST -TimeoutSec 5
   if ($onErr.notify -ne $false) { Bad "error 的系统通知应为关，实际 $($onErr.notify)" }
   Ok "系统通知按默认生效：question=$($onQ.notify) done=$($onDone.notify) error=$($onErr.notify)"
 
   # 旧版本遗留的 system.events 必须被丢弃：界面只有总开关，逐事件字段会变成
   # 用户改不了的死锁（曾导致「任务完成」永远不弹通知）
-  Invoke-RestMethod -Uri "$Base/dsh-notify/settings.json" -Method POST -TimeoutSec 5 `
+  Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/settings.json" -Method POST -TimeoutSec 5 `
     -ContentType 'application/json' -Body '{"system":{"events":{"error":true}}}' | Out-Null
-  $sysBack = Invoke-RestMethod -Uri "$Base/dsh-notify/settings.json" -TimeoutSec 5
+  $sysBack = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/settings.json" -TimeoutSec 5
   if ($sysBack.settings.system.enabled -ne $true) { Bad "system.enabled 被后续写入抹掉了" }
   if ($null -ne $sysBack.settings.system.events) { Bad "system.events 应已废弃，但仍存在" }
   Ok "系统通知只剩总开关（旧 events 字段已丢弃）"
 
   # 临时静音不该吞掉系统通知
-  Invoke-RestMethod -Uri "$Base/dsh-notify/mute.json" -Method POST -ContentType 'application/json' -Body '{"muted":true}' -TimeoutSec 5 | Out-Null
-  $mutedNotify = Invoke-RestMethod -Uri "$Base/dsh-notify/ping?kind=question" -Method POST -TimeoutSec 5
+  Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/mute.json" -Method POST -ContentType 'application/json' -Body '{"muted":true}' -TimeoutSec 5 | Out-Null
+  $mutedNotify = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/ping?kind=question" -Method POST -TimeoutSec 5
   if ($mutedNotify.sound -ne 'none') { Bad "静音后 sound 应为 none" }
   if ($mutedNotify.notify -ne $true) { Bad "静音不该影响系统通知，实际 notify=$($mutedNotify.notify)" }
   Ok "两条通道独立：静音时 sound=$($mutedNotify.sound) 而 notify=$($mutedNotify.notify)"
-  Invoke-RestMethod -Uri "$Base/dsh-notify/mute.json" -Method POST -ContentType 'application/json' -Body '{"muted":false}' -TimeoutSec 5 | Out-Null
+  Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/mute.json" -Method POST -ContentType 'application/json' -Body '{"muted":false}' -TimeoutSec 5 | Out-Null
 
   # 复位，避免影响后续断言
-  Invoke-RestMethod -Uri "$Base/dsh-notify/settings.json" -Method POST -TimeoutSec 5 `
+  Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/settings.json" -Method POST -TimeoutSec 5 `
     -ContentType 'application/json' -Body '{"system":{"enabled":false}}' | Out-Null
   Ok "设置持久化到 $($back.settings | ConvertTo-Json -Compress)"
 
   # 声音目录 + 自定义音频上传/取回/删除
-  $sounds = Invoke-RestMethod -Uri "$Base/dsh-notify/sounds.json" -TimeoutSec 5
+  $sounds = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/sounds.json" -TimeoutSec 5
   if ($sounds.builtin.Count -lt 5) { Bad "内置音效目录过少: $($sounds.builtin.Count)" }
   Ok "GET /dsh-notify/sounds.json -> 内置 $($sounds.builtin.Count) 个、自定义 $($sounds.custom.Count) 个"
 
@@ -204,17 +221,17 @@ try {
   $wav = [byte[]](0x52,0x49,0x46,0x46, 0x24,0x00,0x00,0x00, 0x57,0x41,0x56,0x45, 0x66,0x6D,0x74,0x20,
                   0x10,0x00,0x00,0x00, 0x01,0x00,0x01,0x00, 0x40,0x1F,0x00,0x00, 0x80,0x3E,0x00,0x00,
                   0x02,0x00,0x10,0x00, 0x64,0x61,0x74,0x61, 0x00,0x00,0x00,0x00)
-  $up = Invoke-RestMethod -Uri "$Base/dsh-notify/audio" -Method POST -TimeoutSec 10 `
+  $up = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/audio" -Method POST -TimeoutSec 10 `
     -ContentType 'application/json' `
     -Body (@{ name = 'e2e-test'; mime = 'audio/wav'; dataBase64 = [Convert]::ToBase64String($wav) } | ConvertTo-Json -Compress)
   if (-not $up.ok) { Bad "上传自定义音频失败: $($up | ConvertTo-Json -Compress)" }
   Ok "上传自定义音频 -> $($up.sound.id) ($($up.sound.bytes) bytes)"
 
-  $sounds2 = Invoke-RestMethod -Uri "$Base/dsh-notify/sounds.json" -TimeoutSec 5
+  $sounds2 = Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/sounds.json" -TimeoutSec 5
   if ($sounds2.custom.Count -ne 1) { Bad "上传后自定义音效应为 1 个，实际 $($sounds2.custom.Count)" }
   Ok "自定义音效已出现在目录里：$($sounds2.custom[0].name)"
 
-  $audioRaw = Invoke-WebRequest -Uri "$Base$($up.sound.url)" -UseBasicParsing -TimeoutSec 5
+  $audioRaw = Invoke-WebRequest -Uri "$Base$($up.sound.url)" -WebSession $WebSession -UseBasicParsing -TimeoutSec 5
   if ($audioRaw.StatusCode -ne 200) { Bad "取回音频状态码 $($audioRaw.StatusCode)" }
   if ($audioRaw.Headers['Content-Type'] -notmatch 'audio/wav') { Bad "音频 Content-Type 不对: $($audioRaw.Headers['Content-Type'])" }
   if ($audioRaw.RawContentLength -ne $wav.Length) { Bad "取回长度不符：$($audioRaw.RawContentLength) vs $($wav.Length)" }
@@ -223,7 +240,7 @@ try {
   # 非法格式必须被拒
   $rejected = $false
   try {
-    Invoke-RestMethod -Uri "$Base/dsh-notify/audio" -Method POST -TimeoutSec 10 `
+    Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/audio" -Method POST -TimeoutSec 10 `
       -ContentType 'application/json' `
       -Body (@{ name='bad'; mime='application/zip'; dataBase64=[Convert]::ToBase64String($wav) } | ConvertTo-Json -Compress) | Out-Null
   } catch { $rejected = $true }
@@ -231,14 +248,14 @@ try {
   Ok "非音频 mime 被拒绝"
 
   $upId = [string]$up.sound.id -replace '^custom:', ''
-  Invoke-RestMethod -Uri "$Base/dsh-notify/audio/$upId" -Method DELETE -TimeoutSec 5 | Out-Null
+  Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/audio/$upId" -Method DELETE -TimeoutSec 5 | Out-Null
   $gone = $false
-  try { Invoke-WebRequest -Uri "$Base/dsh-notify/audio/$upId" -UseBasicParsing -TimeoutSec 5 | Out-Null } catch { $gone = $true }
+  try { Invoke-WebRequest -Uri "$Base/dsh-notify/audio/$upId" -WebSession $WebSession -UseBasicParsing -TimeoutSec 5 | Out-Null } catch { $gone = $true }
   if (-not $gone) { Bad "删除后音频仍可访问" }
   Ok "删除自定义音频生效"
 
   # 把设置还原成默认，避免影响后续断言
-  Invoke-RestMethod -Uri "$Base/dsh-notify/settings.json" -Method POST -TimeoutSec 5 `
+  Invoke-RestMethod -WebSession $WebSession -Uri "$Base/dsh-notify/settings.json" -Method POST -TimeoutSec 5 `
     -ContentType 'application/json' `
     -Body '{"mode":"on","events":{"done":{"on":true,"sound":"default:done"},"question":{"on":true,"sound":"default:question"}}}' | Out-Null
 
@@ -251,7 +268,7 @@ try {
   $token = $mTok.Groups[1].Value
   Ok "已取得首页 token（长度 $($token.Length)）"
 
-  $html = (Invoke-WebRequest -Uri "$Base/?token=$token" -UseBasicParsing -TimeoutSec 20).Content
+  $html = (Invoke-WebRequest -Uri "$Base/?token=$token" -WebSession $WebSession -UseBasicParsing -TimeoutSec 20).Content
   # 客户端模块系统把 boot graph 作为 window.__DSH_BOOT__ 注入 <head>；
   # 插件行必须出现在里面，否则页面根本不会去加载我们的 client.js。
   if ($html -notmatch '__DSH_BOOT__') { Bad "首页 HTML 里没有 __DSH_BOOT__（客户端模块系统没生效）" }
@@ -305,7 +322,7 @@ try {
   foreach ($piece in $targets) {
     $fetchUrl = "$Base/" + ($piece -replace '^\.?/', '')
     try {
-      $r = Invoke-WebRequest -Uri $fetchUrl -UseBasicParsing -TimeoutSec 15
+      $r = Invoke-WebRequest -Uri $fetchUrl -WebSession $WebSession -UseBasicParsing -TimeoutSec 15
       $tried += "$fetchUrl -> $($r.StatusCode) ($($r.RawContentLength) bytes)"
       if ($r.StatusCode -eq 200 -and $r.Content -match '__ModuleLoader__') { $bundle = $r; $usedUrl = $fetchUrl; break }
     } catch { $tried += "$fetchUrl -> $($_.Exception.Message)" }
