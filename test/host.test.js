@@ -384,6 +384,42 @@ test('approval/policy 事件跟踪：never 不响，切回 ask 后恢复响', as
   assert.equal(st.kind, 'approval')
 })
 
+test('approval 策略优先公开 overrideOf+config（effectivePolicy 是 private，不依赖它）', async () => {
+  // rc.2：effectivePolicy 是 TS private 方法，公开面 overrideOf + config.policy 与之等价
+  // （override ?? config ?? 'ask'）。公开面与 private 不一致时应以公开面为准。
+  const h = boot()
+  h.ctx.__approval = {
+    effectivePolicy: () => 'ask',
+    overrideOf: () => 'never',
+    config: { policy: 'ask' },
+  }
+  h.emit('session/event', session('s1'), ev('approval/asked', { id: 'a1' }))
+  assert.equal((await stateOf(h.routes)).json.seq, 0, 'overrideOf=never 时应静默（公开面胜过 private）')
+
+  const h2 = boot()
+  h2.ctx.__approval = {
+    effectivePolicy: () => 'ask',
+    config: { policy: 'never' },
+  }
+  h2.emit('session/event', session('s1'), ev('approval/asked', { id: 'a1' }))
+  assert.equal((await stateOf(h2.routes)).json.seq, 0, 'config.policy=never 时应静默（无 overrideOf 也成立）')
+})
+
+test('tool/result 按 message.toolCallId 选择性清 approval 挂起（rc.2 真实形状）', async () => {
+  const h = boot()
+  const s = session('s1')
+  h.emit('session/event', s, ev('approval/asked', { id: 'req-1', callId: 'call-9' }))
+  assert.equal((await stateOf(h.routes)).json.diagnostics.waiting.length, 1)
+
+  // 别的工具的结果不应清掉这次等授权的挂起
+  h.emit('session/event', s, ev('tool/result', { turn: 1, step: 1, message: { toolCallId: 'call-other', source: { kind: 'tool', callId: 'call-other' } } }))
+  assert.equal((await stateOf(h.routes)).json.diagnostics.waiting.length, 1, '不匹配的 tool/result 不应清挂起')
+
+  // 本次调用的结果应清掉挂起（rc.2 形状：callId 在 message.toolCallId / message.source.callId，无顶层 data.callId）
+  h.emit('session/event', s, ev('tool/result', { turn: 1, step: 2, message: { toolCallId: 'call-9', source: { kind: 'tool', callId: 'call-9' } } }))
+  assert.equal((await stateOf(h.routes)).json.diagnostics.waiting.length, 0, '匹配的 tool/result 应清挂起')
+})
+
 test('子代理会话默认不打扰，关掉过滤则照响', async () => {
   const h = boot({ skipSubagents: true })
   h.emit('session/event', subagentSession('sub1'), ev('turn/end', { turn: 1, reason: { kind: 'completed' } }))

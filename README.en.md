@@ -81,6 +81,8 @@ dsh plugin --profile desktop add github:SciF-Lin/dsh-notify-sound-plus
 
 **Restart DSH** afterwards and it takes effect.
 
+Compatibility: verified on DSH 0.3.0-rc.2 (`engines.dsh: ^0.3.0-rc.1`).
+
 ### 2. The row in General settings
 
 Open **Settings → General** and you will see **「声音提醒」**:
