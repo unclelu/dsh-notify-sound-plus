@@ -81,7 +81,7 @@ dsh plugin --profile desktop add github:SciF-Lin/dsh-notify-sound-plus
 
 装完**重启 DSH** 就生效。
 
-兼容性：已在 DSH 0.3.0-rc.2 上验证可用（`engines.dsh: ^0.3.0-rc.1`）。
+兼容性：已在 DSH 0.3.0-rc.4 上验证可用（`engines.dsh: ^0.3.0-rc.1`）。
 
 ### 2. 通用设置里的那一行
 
