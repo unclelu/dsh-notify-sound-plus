@@ -81,7 +81,7 @@ dsh plugin --profile desktop add github:SciF-Lin/dsh-notify-sound-plus
 
 **Restart DSH** afterwards and it takes effect.
 
-Compatibility: verified on DSH 0.3.0-rc.4 (`engines.dsh: ^0.3.0-rc.1`).
+Compatibility: targets DSH 0.4.0-alpha.1 (`engines.dsh: ^0.4.0-alpha.1`; checked item-by-item against the 0.4.0-alpha.1 source and upgrade guides).
 
 ### 2. The row in General settings
 
