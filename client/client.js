@@ -16,6 +16,9 @@
  *
  * ⚠️ 官方 ui-primitives 是**可选**依赖：整个包必须能在缺它时降级运行
  *    （自绘控件），否则一旦宿主版本不同就会整块 UI 白掉。见 PRIMITIVES 探测。
+ *
+ * 版本适配：设置行槽位按 __DSH_BOOT__.release.version 选择（0.3.0+ 用「通知」分组，
+ * 更早回退 legacy 的 settings.general.item），见 settingsRowSlot()。
  */
 window.__ModuleLoader__.load({
   // id 必须 === package.json 的 name：宿主用「解析出的包名」标识浏览器模块
@@ -30,6 +33,34 @@ window.__ModuleLoader__.load({
     var POLL_MS = 900
     var PLUGIN_ID = 'dsh-notify-sound-plus'
     var REPO_URL = 'https://github.com/SciF-Lin/dsh-notify-sound-plus'
+
+    // DSH 0.3.0 起「通用设置」按分组卡片渲染：通知类设置归入「通知」分组，
+    // 且该分组只在有插件贡献设置行时才显示（settings.general.group.notifications.item）。
+    // 更早的版本没有这个 slot，仍用 legacy 的 settings.general.item，否则设置行会凭空消失。
+    var NOTIFY_GROUP_SLOT = 'settings.general.group.notifications.item'
+    var LEGACY_ROW_SLOT = 'settings.general.item'
+
+    /**
+     * 当前宿主该用哪个设置行 slot。
+     * 只看主、次两段（第三段不校验）；任何读不到/解析不了的情况一律回落 legacy，
+     * 即保持旧行为——最坏只是落在「常规」组，不会整行消失。
+     */
+    function settingsRowSlot() {
+      try {
+        var boot = window.__DSH_BOOT__
+        var v = boot && boot.release && boot.release.version
+        if (typeof v === 'string') {
+          // 严格只认「可选 v 前缀 + 主.次 两段数字」：split+Number 会把空段（Number('')===0）、
+          // 十六进制（Number('0x1')===1）也放行，拿这些当语义版本会误判槽位。补丁段不校验
+          // （'0.3.0-rc.1' 的后缀整体不看）。解析不出就落回 legacy，保持旧行为。
+          var m = /^v?(\d+)\.(\d+)/i.exec(v.trim())
+          if (m) {
+            if (Number(m[1]) > 0 || Number(m[2]) >= 3) return NOTIFY_GROUP_SLOT
+          }
+        }
+      } catch (err) {}
+      return LEGACY_ROW_SLOT
+    }
 
     // ============================================== 官方图标（路径内联，零依赖）
     // 为什么内联而不是 require 官方 ui-primitives 的图标组件：
@@ -426,8 +457,11 @@ window.__ModuleLoader__.load({
        * 权限没给就静默跳过（不反复弹权限框骚扰用户）。
        * @param {'done'|'question'|'approval'|'error'} kind
        * @param {boolean} force 试听用：绕过权限检查之外的开关（权限仍必须已授予）
+       * @param {object} [item] 这条通知自己的数据（轮询逐条消费时传，含 title/session）。
+       *   传了就以它为准拼正文与 tag——哪怕标题为空串也不回落到全局 lastTitle，
+       *   免得标题串到别的会话头上；没传（面板试听）时才用全局最近一条的信息。
        */
-      function notifySystem(kind, force) {
+      function notifySystem(kind, force, item) {
         if (!notificationsSupported()) return false
         if (permission() !== 'granted') return false
         var meta = NOTIFY_TEXT[kind] || NOTIFY_TEXT.done
@@ -435,11 +469,12 @@ window.__ModuleLoader__.load({
           var title = meta.title
           var body = meta.body
           // 带上会话名，多个会话同时跑时能分清是哪一个
-          var st = state.settings
-          if (state.lastTitle) body = state.lastTitle + ' · ' + body
+          var itemTitle = item && item.title != null ? String(item.title) : state.lastTitle
+          var itemSession = item && item.session != null ? String(item.session) : state.lastSession
+          if (itemTitle) body = itemTitle + ' · ' + body
           var n = new window.Notification(title, {
             body: body,
-            tag: PLUGIN_ID + ':' + kind + ':' + (state.lastSession || ''),
+            tag: PLUGIN_ID + ':' + kind + ':' + (itemSession || ''),
             silent: false,
           })
           try {
@@ -590,14 +625,42 @@ window.__ModuleLoader__.load({
             return
           }
           if (seq <= state.lastSeq) return
+          // 先推进水位再处理：处理中途下一轮到达时已越过这批，不会重复消费
+          var prevSeq = state.lastSeq
           state.lastSeq = seq
-          // 记下会话信息，系统通知里带上它好分辨是哪个会话
-          if (st.title) state.lastTitle = String(st.title)
-          if (st.session) state.lastSession = String(st.session)
-          if (st.kind) state.lastKind = String(st.kind)
-          // 宿主已经把「该不该提示」判好了，这里只认 sound / notify
-          if (st.sound && st.sound !== 'none') play(st.sound)
-          if (st.notify === true && st.kind) notifySystem(st.kind, false)
+          // 宿主状态带最近若干条通知（outbox）：轮询间隔内攒下的几条都要捡回来，
+          // 只看最新一条会把中间条的系统通知吞掉。取水位之后的新条目按 seq 升序消费；
+          // 万一响应里没有 outbox（或新条目不在其中，如状态比 outbox 超前一帧），
+          // 回退到顶层最新一条本身，保证不丢最后一帧。
+          var fresh = []
+          var box = Array.isArray(st.outbox) ? st.outbox : []
+          for (var i = 0; i < box.length; i++) {
+            var one = box[i]
+            // 上界同样要卡：outbox 若超前顶层一帧（响应是两帧拼的），seq>顶层 的条目留到下帧
+            // 顶层追上时再消费，否则会被当作已消费吞掉、且水位已推进、永远补不回来。
+            if (one && Number(one.seq) > prevSeq && Number(one.seq) <= seq) fresh.push(one)
+          }
+          fresh.sort(function (a, b) { return Number(a.seq) - Number(b.seq) })
+          // 反过来顶层超前 outbox 一帧时，把顶层条目补进同批末尾：只靠下面「空才回退」会丢掉这一批。
+          if (fresh.length && seq > Number(fresh[fresh.length - 1].seq)) fresh.push(st)
+          if (!fresh.length) fresh.push(st)
+          // 记下最新一条的会话信息（面板展示/未传 item 时的兜底）
+          var last = fresh[fresh.length - 1]
+          // 按「属性在不在」赋值（含空串清零）：只判真值会把上一条的旧会话名一直留着，
+          // 串进后续无标题条目的兜底通知里。
+          if (last.title != null) state.lastTitle = String(last.title)
+          if (last.session != null) state.lastSession = String(last.session)
+          if (last.kind) state.lastKind = String(last.kind)
+          // 宿主已经把「该不该提示」判好了，这里只认每条的 sound / notify。
+          // 声音只播最后一条有声的：攒了几条连着响太吵，最新那声足够提醒；
+          // 系统通知逐条弹（同 kind+同会话的 tag 相同，后弹的会覆盖通知中心里的旧条，属已知取舍）。
+          for (var j = fresh.length - 1; j >= 0; j--) {
+            if (fresh[j].sound && fresh[j].sound !== 'none') { play(fresh[j].sound); break }
+          }
+          for (var k = 0; k < fresh.length; k++) {
+            var it = fresh[k]
+            if (it.notify === true && it.kind) notifySystem(it.kind, false, it)
+          }
         }).then(null, function () {})
       }
 
@@ -935,6 +998,8 @@ window.__ModuleLoader__.load({
       var msgPair = React.useState('')
       var msg = msgPair[0]
       var setMsg = msgPair[1]
+      // 测试按钮防连点：权限申请在途时只算一次点击（须在 !settings 早退之前声明，守 hooks 顺序）
+      var testInflightRef = React.useRef(false)
       if (!settings) return null
 
       var sys = settings.system || { enabled: false }
@@ -1055,7 +1120,7 @@ window.__ModuleLoader__.load({
             ),
           ),
 
-          // —— 系统通知 ——（只保留总开关）
+          // —— 系统通知 ——（总开关 + 测试按钮）
           h('div', { className: 'dshns-pSection' }, '系统通知'),
           h('div', { className: 'dshns-pGroup' },
             h(SettingRow, {
@@ -1076,6 +1141,38 @@ window.__ModuleLoader__.load({
                   }
                 },
               }),
+              // 测试按钮不受总开关影响（同试听不看模式开关）：要诊断的正是
+              // 「权限已授予 → 真能弹出」这条链路本身。判定走 rt.permission() 实时读，
+              // 不看面板状态里的 notifyPermission（那只是渲染时的快照）。
+              h('button', {
+                className: 'dshns-btn',
+                type: 'button',
+                title: '发送一条测试系统通知',
+                onClick: function () {
+                  // 申请在途期间连点直接忽略：重复点击只会叠申请弹窗、连发几条测试通知
+                  if (testInflightRef.current) return
+                  testInflightRef.current = true
+                  var done = function (ok) {
+                    testInflightRef.current = false
+                    setMsg(ok
+                      ? '已发送一条测试系统通知'
+                      : '发不出系统通知：请检查浏览器 / 系统的通知权限')
+                  }
+                  var send = function () {
+                    try {
+                      // 测试通知显式不带真实会话（空标题 + 独立会话名）：
+                      // 不借最近一条的会话名拼正文，tag 也与真实 done 不互相替换。
+                      done(!!rt.notifySystem('done', true, { title: '', session: '__test__' }))
+                    } catch (err) { done(false) }
+                  }
+                  if (rt.permission() !== 'granted') {
+                    // 必须在点击手势里申请，否则浏览器直接拒；回来再试发
+                    rt.requestPermission().then(send, function () { done(false) })
+                  } else {
+                    send()
+                  }
+                },
+              }, '测试'),
             ),
           ),
 
@@ -1235,10 +1332,11 @@ window.__ModuleLoader__.load({
 
       runtime.start()
 
-      // ① 通用设置里的一行
-      ctx.slots.inject('settings.general.item', function () {
+      // ① 通用设置里的一行（0.3+ 落「通知」分组，老版回落 legacy，见 settingsRowSlot）
+      var rowSlot = settingsRowSlot()
+      ctx.slots.inject(rowSlot, function () {
         return ctx.slots.register({
-          name: 'settings.general.item',
+          name: rowSlot,
           id: PLUGIN_ID,
           order: 12,
           inject: function () { return { api: runtime } },
@@ -1259,7 +1357,7 @@ window.__ModuleLoader__.load({
       // runtime 用 getter 暴露 —— 直接存快照会在 teardown 后留一个已释放的旧对象。
       try {
         window.__DSH_NOTIFY__ = {
-          version: '2.2.0',
+          version: '2.3.0',
           get runtime() { return runtime },
           get state() { return runtime ? runtime.state : null },
           play: function (id) { if (runtime) runtime.play(id, { force: true }) },

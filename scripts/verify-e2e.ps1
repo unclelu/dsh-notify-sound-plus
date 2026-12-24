@@ -330,9 +330,10 @@ try {
   if (-not $bundle) { Bad "取不到客户端 bundle。尝试记录：`n      $($tried -join "`n      ")" }
   Ok "GET $usedUrl -> 200, $($bundle.RawContentLength) bytes, 含 __ModuleLoader__ 工厂"
   if ($bundle.Content -notmatch [regex]::Escape($PkgName)) { Bad "bundle 内容里没有包名 $PkgName" }
-  if ($bundle.Content -notmatch 'settings\.general\.item') { Bad "bundle 里没有注册 settings.general.item" }
+  if ($bundle.Content -notmatch 'settings\.general\.item') { Bad "bundle 里没有旧槽位 settings.general.item（老宿主回落保底）" }
+  if ($bundle.Content -notmatch 'settings\.general\.group\.notifications\.item') { Bad "bundle 里没有新槽位 settings.general.group.notifications.item（0.3+ 宿主进「通知」组）" }
   if ($bundle.Content -notmatch 'conversation\.input\.left') { Bad "bundle 里没有注册 conversation.input.left" }
-  Ok "bundle 含两个 slot 注册 + 包名（确认 UI 入口会被页面挂载）"
+  Ok "bundle 含设置行双槽位 + 对话输入框 slot 注册 + 包名（确认 UI 入口会被页面挂载）"
 
   Write-Host "`n全部通过。" -ForegroundColor Green
 }

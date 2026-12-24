@@ -63,18 +63,27 @@ window.__ModuleLoader__.load({
 
 ## 3. 两个 slot
 
-### 3.1 `settings.general.item`（通用设置里的行）
+### 3.1 设置行 slot（按宿主版本二选一，通用设置里的行）
 
-只放**摘要**：标题 + 模式下拉 + 播放图标按钮 + 齿轮按钮。完整设置走齿轮打开的弹窗。
+设置行在新旧两套宿主里落点不同，客户端启动时按 `__DSH_BOOT__.release.version`
+的主、次两段选名注入（`settingsRowSlot()`，单选一个、共用同一个 SoundRow 组件）：
+
+| 宿主版本 | slot 名 |
+|---|---|
+| ≥0.3（主段>0 或次段≥3） | `settings.general.group.notifications.item`（「通知」分组） |
+| 其余 / 读不到 / 解析不出 | `settings.general.item`（旧「常规」组，回落保旧行为） |
 
 ```js
-ctx.slots.inject('settings.general.item', () => ctx.slots.register({
-  name: 'settings.general.item',
+// slotName 由 settingsRowSlot() 按上表选出
+ctx.slots.inject(slotName, () => ctx.slots.register({
+  name: slotName,
   id: 'dsh-notify-sound-plus',  // 必填
   order: 12,                    // Language=0, Appearance=10, FontSize=11, ComposerEnter=20
   inject: () => ({ api })       // 额外 props，会合并进组件 props
 }, SoundRow))
 ```
+
+只放**摘要**：标题 + 模式下拉 + 播放图标按钮 + 齿轮按钮。完整设置走齿轮打开的弹窗。
 
 组件收到的 props：`inject()` 返回的对象 + slot 自己的 props。组件读 `props.api`。
 
@@ -115,8 +124,9 @@ document keydown，卸载即摘）。不走嵌套弹层的内部行为。
 分组：
 
 - **声音提示**：四事件（开关 + 声音下拉 + 播放按钮）、音量、「应用在前台运行时不提示」
-- **系统通知**：**只有总开关**。打开后哪些事件弹由宿主默认值决定
-  （`done/question/approval` 弹、`error` 不弹）
+- **系统通知**：**总开关 + 测试按钮**。打开后哪些事件弹由宿主默认值决定
+  （`done/question/approval` 弹、`error` 不弹）；测试按钮点按即发一条 `done` 通知
+  （未授权先在手势里申请权限），不受总开关影响，用于诊断权限链路
 - **自定义音频**：上传 + 已上传列表
 
 **模式不放进弹窗**——它已经显示在通用设置那一行，重复一份只会让人怀疑两处不同步。

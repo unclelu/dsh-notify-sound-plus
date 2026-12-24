@@ -89,6 +89,16 @@ function makeEnv(opts) {
   const listeners = new Map()
   const requested = []
   let notifPermission = o.permission || 'granted'
+  // 轮询测试用：/state 按序列逐次返回；interval 回调被捕获供 tick() 手动触发；音符计数供断言「只播了一条声音」
+  const stateSequence = Array.isArray(o.stateSequence) ? o.stateSequence.slice() : null
+  let lastState = null
+  const intervalCallbacks = []
+  let noteCount = 0
+  // F1: 记录每一次发声的波形与频率（start 时取已赋值的 type/frequency）——
+  // 只数音符个数分不出 question/error（都是 2 个音符），必须数到频率才有鉴别力。
+  const played = []
+  let requestCount = 0
+  const deferredResolvers = []
 
   const React = fakeReact()
 
@@ -120,7 +130,17 @@ function makeEnv(opts) {
     AudioContext: class {
       constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {} }
       createGain() { return { gain: { value: 1, setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} } }
-      createOscillator() { return { type: '', frequency: { setValueAtTime() {} }, connect() {}, start() {}, stop() {} } }
+      createOscillator() {
+        noteCount++
+        const osc = {
+          type: '', _freq: 0,
+          frequency: { setValueAtTime(v) { osc._freq = v } },
+          connect() {},
+          start() { played.push({ w: osc.type, f: osc._freq }) },
+          stop() {},
+        }
+        return osc
+      }
       resume() { return Promise.resolve() }
       close() { return Promise.resolve() }
     },
@@ -128,9 +148,14 @@ function makeEnv(opts) {
     FileReader: class {},
     fetch(url, o2) {
       fetches.push({ url, opts: o2 })
+      if (stateSequence && String(url).endsWith('/state')) {
+        if (stateSequence.length) lastState = stateSequence.shift()
+        const st = lastState || {}
+        return Promise.resolve({ ok: true, json: () => Promise.resolve(st) })
+      }
       return Promise.resolve({ ok: true, json: () => Promise.resolve({}) })
     },
-    setInterval() { return 1 },
+    setInterval(cb) { intervalCallbacks.push(cb); return intervalCallbacks.length },
     clearInterval() {},
     setTimeout() { return 1 },
     clearTimeout() {},
@@ -163,6 +188,8 @@ function makeEnv(opts) {
     },
   }
   win.window = win
+  // 需要模拟某个宿主版本时，opts.boot 直接给 __DSH_BOOT__ 的值（在 apply 前生效）
+  if ('boot' in o) win.__DSH_BOOT__ = o.boot
 
   const NotificationStub = function (title, options) {
     notifications.push({ title, options })
@@ -173,7 +200,10 @@ function makeEnv(opts) {
   if (o.notification !== false) {
     NotificationStub.permission = notifPermission
     NotificationStub.requestPermission = function () {
+      requestCount++
+      if (o.requestDeferred) return new Promise((res) => { deferredResolvers.push(res) })
       notifPermission = o.requestDenied ? 'denied' : 'granted'
+      NotificationStub.permission = notifPermission
       return Promise.resolve(notifPermission)
     }
     win.Notification = NotificationStub
@@ -181,6 +211,12 @@ function makeEnv(opts) {
   win.__setPermission = function (p) { notifPermission = p; NotificationStub.permission = p }
 
   const ctx = vm.createContext(win)
+  // poll 是 fire-and-forget 的 promise 链：刷几轮微任务 + 一个宏任务让它落定
+  async function flushMicro() {
+    for (let i = 0; i < 8; i++) await Promise.resolve()
+    await new Promise((r) => setTimeout(r, 0))
+    for (let i = 0; i < 8; i++) await Promise.resolve()
+  }
   return {
     win,
     ctx,
@@ -217,6 +253,24 @@ function makeEnv(opts) {
     mount(Comp, props) {
       React.__begin()
       return render(React.createElement(Comp, props), React)
+    },
+    flush: flushMicro,
+    /** 手动触发一轮轮询（所有被捕获的 interval 回调），并等它落定。 */
+    async tick() {
+      for (const cb of intervalCallbacks.slice()) cb()
+      await flushMicro()
+    },
+    /** 已经创建过的振荡器个数 = 已经排过播的音符数（一条声音播几次看它）。 */
+    noteCount: () => noteCount,
+    /** 已发声的音符序列（{w 波形, f 频率}，按 start 顺序）——供鉴别「播的是哪条」，不只数个数。 */
+    playedTones: () => played.slice(),
+    /** requestPermission 被调用的次数（测按钮连点防重入用）。 */
+    requestCount: () => requestCount,
+    /** 解开被推迟的 requestPermission（配合 opts.requestDeferred 测连点）。 */
+    resolvePermission(v) {
+      notifPermission = v
+      NotificationStub.permission = v
+      deferredResolvers.splice(0).forEach((r) => r(v))
     },
   }
 }
@@ -284,6 +338,62 @@ test('模拟 cordis 的代理守门：没 inject 就取不到 slots', () => {
   assert.doesNotThrow(() => mod.apply(good.ctx))
   assert.deepEqual(good.injectCalls.sort(), ['conversation.input.left', 'settings.general.item'])
   assert.equal(good.registrations.length, 2)
+})
+
+// ============================================================ 设置行槽位按版本选择
+
+const NOTIFY_SLOT = 'settings.general.group.notifications.item'
+const LEGACY_SLOT = 'settings.general.item'
+
+/** 给定 __DSH_BOOT__（undefined = 完全不设），apply 后实际注入的设置行槽位名。 */
+function settingsSlotForBoot(boot) {
+  const env = makeEnv(boot === undefined ? {} : { boot })
+  const mod = env.load()
+  const calls = []
+  mod.apply({
+    effect() { return () => {} },
+    slots: {
+      inject(s, r) { calls.push(s); r() },
+      register(m, c) { return () => {} },
+    },
+  })
+  const settings = calls.filter((s) => s.indexOf('settings.') === 0)
+  assert.equal(settings.length, 1, '设置行应恰好注册一次，实际注入: ' + calls.join(','))
+  assert.equal(calls.length, 2, '总注入应恰为设置行 + 静音按钮两处，实际: ' + calls.join(','))
+  return settings[0]
+}
+
+test('槽位选择：DSH 0.3+ 宿主用「通知」分组槽位', () => {
+  for (const v of ['0.3.0', '0.3.0-rc.1', '0.4.0-alpha.1', '0.5.2', '1.2.3', 'v0.3.0', 'V1.2.3', ' 0.4.0']) {
+    assert.equal(settingsSlotForBoot({ release: { version: v } }), NOTIFY_SLOT, v)
+  }
+})
+
+test('槽位选择：只看主、次两段，补丁段畸形不影响（0.3.x 仍进通知组）', () => {
+  assert.equal(settingsSlotForBoot({ release: { version: '0.3.x' } }), NOTIFY_SLOT)
+})
+
+test('槽位选择：0.2.x 及更早回退 legacy 槽位', () => {
+  for (const v of ['0.2.9', '0.0.1', '0.2.0-beta']) {
+    assert.equal(settingsSlotForBoot({ release: { version: v } }), LEGACY_SLOT, v)
+  }
+})
+
+test('槽位选择：读不到 / 畸形 boot 一律回落 legacy 且不抛错', () => {
+  assert.equal(settingsSlotForBoot(undefined), LEGACY_SLOT, '无 __DSH_BOOT__')
+  assert.equal(settingsSlotForBoot(null), LEGACY_SLOT, '__DSH_BOOT__ 为 null')
+  assert.equal(settingsSlotForBoot({}), LEGACY_SLOT, '缺 release')
+  assert.equal(settingsSlotForBoot({ release: {} }), LEGACY_SLOT, '缺 version')
+  assert.equal(settingsSlotForBoot({ release: { version: 42 } }), LEGACY_SLOT, 'version 非字符串')
+  assert.equal(settingsSlotForBoot({ release: { version: 'garbage' } }), LEGACY_SLOT, '无法解析的版本串')
+  assert.equal(settingsSlotForBoot({ release: { version: '0' } }), LEGACY_SLOT, '只有一段')
+  assert.equal(settingsSlotForBoot({ release: { version: 'x.3.0' } }), LEGACY_SLOT, '主段非数字')
+  assert.equal(settingsSlotForBoot({ release: { version: '0.x.0' } }), LEGACY_SLOT, '次段非数字')
+  assert.equal(settingsSlotForBoot({ release: { version: '0x1.0' } }), LEGACY_SLOT, '十六进制主段不算语义版本')
+  assert.equal(settingsSlotForBoot({ release: { version: '0.0x3' } }), LEGACY_SLOT, '十六进制次段不算')
+  assert.equal(settingsSlotForBoot({ release: { version: '.3.0' } }), LEGACY_SLOT, '主段为空')
+  assert.equal(settingsSlotForBoot({ release: { version: '3.' } }), LEGACY_SLOT, '次段为空')
+  assert.equal(settingsSlotForBoot({ release: { version: '0.2e1.0' } }), LEGACY_SLOT, '科学计数次段只取 0.2，仍是旧宿主')
 })
 
 test('只需要 react：不再请求官方 ui-primitives（外观改由内联图标 + 自绘控件保证）', () => {
@@ -928,11 +1038,18 @@ function setupRow(opts) {
   const env = makeEnv(o)
   const mod = env.load()
   let row = null
+  let slot = null
   mod.apply({
     effect() { return () => {} },
     slots: {
       inject(s, r) { r() },
-      register(m, c) { if (m.name === 'settings.general.item') row = c; return () => {} },
+      register(m, c) {
+        // 设置行可能落在 legacy 槽位或「通知」分组槽位，两种都认（按 apply 实际注入的捕获）
+        if (m.name === 'settings.general.item' || m.name === 'settings.general.group.notifications.item') {
+          row = c; slot = m.name
+        }
+        return () => {}
+      },
     },
   })
   const rt = env.win.__DSH_NOTIFY__.runtime
@@ -965,7 +1082,7 @@ function setupRow(opts) {
       custom: [],
     },
   })
-  return { env, rt, row, tree: env.mount(row, {}) }
+  return { env, rt, row, slot, tree: env.mount(row, {}) }
 }
 
 /** 点开齿轮，返回 { tree, panel }（tree 是整棵树，panel 是面板内容）。 */
@@ -1020,3 +1137,310 @@ function collectText(node, out) {
   for (const c of node.children || []) collectText(c, out)
   return out
 }
+
+// ============================================================ 轮询消费 outbox
+
+/** 宿主 outbox 里的一条通知（字段与 lib/index.js notify() 造的条目一致）。 */
+function obItem(seq, kind, sound, notify, title, session) {
+  return { seq, kind, at: 0, session: session || '', title: title || '', sound, notify }
+}
+
+/** /state 响应：顶层字段镜像最新一条，outbox 带上最近若干条。 */
+function stOf(top, outbox) {
+  return {
+    seq: top.seq, kind: top.kind, at: 0,
+    session: top.session || '', title: top.title || '',
+    sound: top.sound, notify: top.notify, muted: false,
+    outbox: outbox || [top],
+  }
+}
+
+/** 一个内置音色有几个音符（从源码 TONES 表数；noteCount 按此换算「播了哪几条」）。 */
+function toneCount(id) {
+  const at = CLIENT_SRC.indexOf("'" + id + "': [")
+  assert.ok(at >= 0, '找不到音色 ' + id)
+  const end = CLIENT_SRC.indexOf(']', at)
+  const body = CLIENT_SRC.slice(at, end)
+  const m = body.match(/\{ f: [\d.]+, t: [\d.]+, d: [\d.]+, p: [\d.]+, w: '[a-z]+' \}/g)
+  assert.ok(m && m.length >= 1, id + ' 至少应有一个音符')
+  return m.length
+}
+
+/** 一个内置音色的签名：每音符的「波形@频率」，从源码 TONES 表解析（与真实播放逐字对应）。 */
+function toneSig(id) {
+  const at = CLIENT_SRC.indexOf("'" + id + "': [")
+  assert.ok(at >= 0, '找不到音色 ' + id)
+  const end = CLIENT_SRC.indexOf(']', at)
+  const body = CLIENT_SRC.slice(at, end)
+  const m = [...body.matchAll(/\{ f: ([\d.]+), t: [\d.]+, d: [\d.]+, p: [\d.]+, w: '([a-z]+)' \}/g)]
+  assert.ok(m.length >= 1, id + ' 至少应有一个音符')
+  return m.map((x) => x[2] + '@' + Number(x[1]))
+}
+
+/** 环境里实际发出的声音签名（与 toneSig 同格式，可直接 deepEqual 比「是哪条在响」）。 */
+function playedSig(env) {
+  return env.playedTones().map((t) => t.w + '@' + t.f)
+}
+
+/** 等 start() 的初始链落定（首轮 poll 消费掉序列第一帧并对齐水位），补回最小可用设置。 */
+async function settleStart(setup) {
+  await setup.env.flush()
+  setup.rt.set({ settings: { mode: 'on', volume: 0.6, muteWhenFocused: false } })
+}
+
+test('轮询：首轮只对齐水位不播不弹，下一轮正常播报最新一条', async () => {
+  const prime = obItem(5, 'done', 'default:done', true, '旧任务', 's-old')
+  const fresh = obItem(6, 'done', 'default:done', true, '新任务', 's-new')
+  const setup = setupRow({ stateSequence: [stOf(prime), stOf(fresh)] })
+  await settleStart(setup)
+  assert.equal(setup.env.noteCount(), 0, '首轮对齐水位不该播声音')
+  assert.equal(setup.env.notifications.length, 0, '首轮不该弹系统通知')
+
+  await setup.env.tick()
+  assert.equal(setup.env.noteCount(), toneCount('default:done'), '第二轮应播一次完成音')
+  assert.equal(setup.env.notifications.length, 1)
+  assert.ok(setup.env.notifications[0].options.body.indexOf('新任务') >= 0, '通知正文应带这条的会话名')
+  assert.equal(setup.env.notifications[0].options.tag, 'dsh-notify-sound-plus:done:s-new')
+})
+
+test('轮询：一轮攒了三条，声音只播最新一条有声的，系统通知逐条弹且各带自己会话', async () => {
+  const i1 = obItem(1, 'done', 'none', false, '', '')
+  const i2 = obItem(2, 'question', 'default:question', true, '问题二', 's2')
+  const i3 = obItem(3, 'done', 'default:done', true, '完成三', 's3')
+  const i4 = obItem(4, 'error', 'default:error', false, '出错了', 's4')
+  const setup = setupRow({ stateSequence: [stOf(i1), stOf(i4, [i2, i3, i4])] })
+  await settleStart(setup)
+
+  await setup.env.tick()
+  assert.deepEqual(playedSig(setup.env), toneSig('default:error'), '攒了三条也只播最新那条（error）的声音，不连响（比频率序列，不只数音符）')
+  assert.equal(setup.env.notifications.length, 2, 'question 与 done 各弹一条，error 不弹')
+  assert.ok(setup.env.notifications[0].options.body.indexOf('问题二') >= 0)
+  assert.equal(setup.env.notifications[0].options.tag, 'dsh-notify-sound-plus:question:s2')
+  assert.ok(setup.env.notifications[1].options.body.indexOf('完成三') >= 0)
+  assert.equal(setup.env.notifications[1].options.tag, 'dsh-notify-sound-plus:done:s3')
+})
+
+test('轮询：末条无声时播最后一条有声的（不是第一条有声的），一声不连播', async () => {
+  const prime = obItem(1, 'done', 'none', false, '', '')
+  const i2 = obItem(2, 'done', 'default:done', false, '甲', 'sa')
+  const i3 = obItem(3, 'question', 'default:question', false, '乙', 'sb')
+  const i4 = obItem(4, 'error', 'none', false, '丙', 'sc')
+  const setup = setupRow({ stateSequence: [stOf(prime), stOf(i4, [i2, i3, i4])] })
+  await settleStart(setup)
+
+  await setup.env.tick()
+  assert.deepEqual(playedSig(setup.env), toneSig('default:question'), '应播最后一条有声的 question，不是第一条有声的 done，也不是末条的 none')
+  assert.equal(setup.env.notifications.length, 0)
+})
+
+test('轮询：outbox 超前顶层一帧时只消费到顶层水位，下一帧再消费余下条目', async () => {
+  const prime = obItem(5, 'done', 'none', false, '', '')
+  const i6 = obItem(6, 'question', 'default:question', true, '六', 's6')
+  const i7 = obItem(7, 'done', 'default:done', true, '七', 's7')
+  const setup = setupRow({ stateSequence: [stOf(prime), stOf(i6, [i6, i7]), stOf(i7, [i6, i7])] })
+  await settleStart(setup)
+
+  await setup.env.tick()
+  assert.equal(setup.env.notifications.length, 1, '顶层才到 6，这一帧只能消费到 6，7 不能提前被吞')
+  assert.deepEqual(playedSig(setup.env), toneSig('default:question'))
+
+  await setup.env.tick()
+  assert.equal(setup.env.notifications.length, 2, '下一帧顶层到 7 后补上 7，且 6 不重复')
+  assert.ok(setup.env.notifications[1].options.body.indexOf('七') >= 0)
+  assert.deepEqual(playedSig(setup.env), toneSig('default:question').concat(toneSig('default:done')))
+})
+
+test('轮询：顶层超前 outbox 时顶层条目不丢（补入同批消费）', async () => {
+  const prime = obItem(5, 'done', 'none', false, '', '')
+  const i6 = obItem(6, 'question', 'none', true, '夹六', 's6')
+  const top7 = obItem(7, 'done', 'default:done', true, '顶七', 's7')
+  const setup = setupRow({ stateSequence: [stOf(prime), stOf(top7, [i6])] })
+  await settleStart(setup)
+
+  await setup.env.tick()
+  assert.equal(setup.env.notifications.length, 2, 'outbox 里的 6 与顶层的 7 都应消费到')
+  assert.ok(setup.env.notifications[0].options.body.indexOf('夹六') >= 0)
+  assert.ok(setup.env.notifications[1].options.body.indexOf('顶七') >= 0)
+  assert.deepEqual(playedSig(setup.env), toneSig('default:done'), '声音播顶层 7 的完成音（6 是 none）')
+})
+
+test('轮询：条目标题为空串时不回落到上一条会话名（防串话）', async () => {
+  const prime = obItem(1, 'done', 'none', false, '旧会话', 's-old')
+  const named = obItem(2, 'done', 'none', false, '旧会话', 's-old')
+  const blank = obItem(3, 'question', 'none', true, '', '')
+  const setup = setupRow({ stateSequence: [stOf(prime), stOf(named), stOf(blank)] })
+  await settleStart(setup)
+
+  await setup.env.tick()
+  await setup.env.tick()
+  assert.equal(setup.env.notifications.length, 1)
+  assert.ok(setup.env.notifications[0].options.body.indexOf('旧会话') < 0, '空标题条目不应借上一条会话名拼正文')
+  assert.equal(setup.env.notifications[0].options.tag, 'dsh-notify-sound-plus:question:')
+})
+
+test('轮询：最新一条标题为空时清掉兜底会话名，不留旧名给后续通知', async () => {
+  const prime = obItem(1, 'done', 'none', false, '', '')
+  const named = obItem(2, 'done', 'none', false, '会话甲', 'sa')
+  const blank = obItem(3, 'done', 'none', false, '', '')
+  const setup = setupRow({ stateSequence: [stOf(prime), stOf(named), stOf(blank)] })
+  await settleStart(setup)
+
+  await setup.env.tick()
+  assert.equal(setup.rt.state.lastTitle, '会话甲', '先确认兜底名已被带标题的条目填上')
+  await setup.env.tick()
+  assert.equal(setup.rt.state.lastTitle, '', '末条无标题应清掉旧名，而不是一直留着串到后来的通知上')
+})
+
+test('轮询：outbox 里水位以下的旧条目不重复消费', async () => {
+  const i4 = obItem(4, 'question', 'default:question', true, '更旧四', 's4')
+  const i5 = obItem(5, 'done', 'default:done', true, '旧五', 's5')
+  const i6 = obItem(6, 'done', 'default:done', true, '最新六', 's6')
+  const setup = setupRow({ stateSequence: [stOf(i5), stOf(i6, [i4, i5, i6])] })
+  await settleStart(setup)
+
+  await setup.env.tick()
+  assert.equal(setup.env.notifications.length, 1, '只有水位之后的新条目被消费')
+  assert.ok(setup.env.notifications[0].options.body.indexOf('最新六') >= 0)
+  assert.equal(setup.env.noteCount(), toneCount('default:done'))
+})
+
+test('轮询：先推进水位，同一帧重复到达也不再消费', async () => {
+  const i5 = obItem(5, 'done', 'none', false, '', '')
+  const i6 = obItem(6, 'question', 'default:question', true, '夹带问题', 's6')
+  // 状态 seq 已到 7、outbox 最新才 6（状态比 outbox 超前一帧）：6 应被消费且水位推到 7
+  const ahead = stOf(obItem(7, 'done', 'none', false, '', ''), [i6])
+  const setup = setupRow({ stateSequence: [stOf(i5), ahead, ahead] })
+  await settleStart(setup)
+
+  await setup.env.tick()
+  assert.equal(setup.env.notifications.length, 1)
+  assert.ok(setup.env.notifications[0].options.body.indexOf('夹带问题') >= 0)
+  const notesAfterFirst = setup.env.noteCount()
+  assert.equal(notesAfterFirst, toneCount('default:question'))
+
+  await setup.env.tick()
+  assert.equal(setup.env.notifications.length, 1, '同一帧不应重复弹')
+  assert.equal(setup.env.noteCount(), notesAfterFirst, '同一帧不应重复播')
+})
+
+test('轮询：响应里没有 outbox 时回退到顶层最新一条', async () => {
+  const i1 = obItem(1, 'done', 'none', false, '', '')
+  const i2 = obItem(2, 'done', 'default:done', true, '回退条', 'sf')
+  const st2 = stOf(i2)
+  delete st2.outbox
+  const setup = setupRow({ stateSequence: [stOf(i1), st2] })
+  await settleStart(setup)
+
+  await setup.env.tick()
+  assert.equal(setup.env.noteCount(), toneCount('default:done'))
+  assert.equal(setup.env.notifications.length, 1)
+  assert.ok(setup.env.notifications[0].options.body.indexOf('回退条') >= 0)
+  assert.equal(setup.env.notifications[0].options.tag, 'dsh-notify-sound-plus:done:sf')
+})
+
+// ============================================================ 系统通知测试按钮
+
+/** 在面板里找系统通知行的「测试」按钮（按 title 定位，不按下标）。 */
+function findTestNotifyButton(tree) {
+  return findAll(tree, (n) => n.type === 'button' && String(n.props.title || '').indexOf('测试系统通知') >= 0)[0]
+}
+
+/** 点完按钮、等异步链落定后重挂面板，取全部文本（面板消息在里面）。 */
+async function clickTestNotify(setup, panel) {
+  const btn = findTestNotifyButton(panel)
+  assert.ok(btn, '系统通知行应有测试按钮')
+  btn.props.onClick()
+  await setup.env.flush()
+  // start 链里的假 settings.json 响应（{}）会把 settings 冲成 undefined，
+  // 面板便回到加载态看不到刚写入的消息——补回完整设置再重挂（与 setMsg 的 state 槽无关）
+  setup.rt.set({
+    ready: true,
+    settings: {
+      mode: 'on',
+      volume: 0.6,
+      muteWhenFocused: false,
+      events: {
+        done: { on: true, sound: 'default:done' },
+        question: { on: true, sound: 'default:question' },
+        approval: { on: true, sound: 'default:approval' },
+        error: { on: true, sound: 'default:error' },
+      },
+      system: { enabled: false, events: { done: false, question: true, approval: true, error: false } },
+    },
+  })
+  return collectText(setup.env.mount(setup.row, {})).join('')
+}
+
+test('系统通知行渲染「测试」按钮，总开关关着时也在', () => {
+  const setup = setupRow() // systemEnabled 默认 false，总开关是关的
+  const { panel } = openPanel(setup)
+  const btn = findTestNotifyButton(panel)
+  assert.ok(btn, '应渲染测试按钮')
+  assert.equal(collectText(btn).join(''), '测试')
+  assert.equal(btn.props.title, '发送一条测试系统通知')
+  assert.equal(btn.props.className, 'dshns-btn')
+})
+
+test('测试按钮：权限已授予时直接发一条 done 通知并报成功', async () => {
+  const setup = setupRow({ permission: 'granted' })
+  const { panel } = openPanel(setup)
+  setup.rt.state.lastTitle = '真实会话'
+  setup.rt.state.lastSession = 's-real'
+  const before = setup.env.notifications.length
+  const text = await clickTestNotify(setup, panel)
+  assert.equal(setup.env.notifications.length, before + 1, '应新增一条系统通知')
+  assert.equal(setup.env.notifications[before].title, '任务完成')
+  assert.ok(setup.env.notifications[before].options.body.indexOf('真实会话') < 0, '测试通知不应继承最近一条真实会话名')
+  assert.equal(setup.env.notifications[before].options.tag, 'dsh-notify-sound-plus:done:__test__', '测试通知用独立 tag，不与真实 done 通知互相替换')
+  assert.ok(text.indexOf('已发送一条测试系统通知') >= 0, '面板应报成功文案，实际文本：' + text.slice(-120))
+})
+
+test('测试按钮：权限为 default 时先在手势里申请、授予后再发', async () => {
+  const setup = setupRow({ permission: 'default' })
+  const { panel } = openPanel(setup)
+  const before = setup.env.notifications.length
+  const text = await clickTestNotify(setup, panel)
+  assert.equal(setup.env.notifications.length, before + 1, '申请成功后应补发一条')
+  assert.ok(text.indexOf('已发送一条测试系统通知') >= 0)
+})
+
+test('测试按钮：申请被拒时不弹、只报失败文案', async () => {
+  const setup = setupRow({ permission: 'default', requestDenied: true })
+  const { panel } = openPanel(setup)
+  const before = setup.env.notifications.length
+  const text = await clickTestNotify(setup, panel)
+  assert.equal(setup.env.notifications.length, before, '被拒不应弹出任何通知')
+  assert.ok(text.indexOf('发不出系统通知：请检查浏览器 / 系统的通知权限') >= 0, '面板应报失败文案')
+})
+
+test('测试按钮：权限初始即为 denied 时不弹、报失败文案', async () => {
+  const setup = setupRow({ permission: 'denied', requestDenied: true })
+  const { panel } = openPanel(setup)
+  const before = setup.env.notifications.length
+  const text = await clickTestNotify(setup, panel)
+  assert.equal(setup.env.notifications.length, before, '被拒不应弹出任何通知')
+  assert.ok(text.indexOf('发不出系统通知：请检查浏览器 / 系统的通知权限') >= 0, '面板应报失败文案')
+})
+
+test('测试按钮：环境不支持系统通知时不弹、报失败文案且不抛错', async () => {
+  const setup = setupRow({ notification: false })
+  const { panel } = openPanel(setup)
+  const before = setup.env.notifications.length
+  const text = await clickTestNotify(setup, panel)
+  assert.equal(setup.env.notifications.length, before, '不支持时不应弹出任何通知')
+  assert.ok(text.indexOf('发不出系统通知：请检查浏览器 / 系统的通知权限') >= 0, '面板应报失败文案')
+})
+
+test('测试按钮：申请权限在途时连点只申请一次、只发一条', async () => {
+  const setup = setupRow({ permission: 'default', requestDeferred: true })
+  const { panel } = openPanel(setup)
+  const btn = findTestNotifyButton(panel)
+  assert.ok(btn, '系统通知行应有测试按钮')
+  const before = setup.env.notifications.length
+  btn.props.onClick()
+  btn.props.onClick()
+  assert.equal(setup.env.requestCount(), 1, '在途期间的第二次点击不应再调 requestPermission')
+  setup.env.resolvePermission('granted')
+  await setup.env.flush()
+  assert.equal(setup.env.notifications.length, before + 1, '只应补发一条测试通知')
+})
